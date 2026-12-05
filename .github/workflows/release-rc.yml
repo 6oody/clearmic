@@ -1,0 +1,101 @@
+name: Build and Publish Pre-Release RC
+
+on:
+  push:
+    tags:
+      - 'v*-rc*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            unzip
+
+      - name: Download and verify proven payload binaries
+        run: |
+          python3 -c '
+          import io, os, zipfile, urllib.request, hashlib
+
+          dest_dir = "v2.1.0/controller/payload_full"
+          os.makedirs(dest_dir, exist_ok=True)
+
+          m_url = "https://raw.githubusercontent.com/outspeed-ai/dfnstream-py/main/src/dfnstream_py/onnx/denoiser_model.onnx"
+          m_bytes = urllib.request.urlopen(m_url).read()
+          m_sha = hashlib.sha256(m_bytes).hexdigest()
+          assert len(m_bytes) == 17132966, f"Unexpected denoiser_model size: {len(m_bytes)}"
+          assert m_sha == "67f0a4102d33edaf6566460714ba59c57e666e90c776eabca27606adab664f18", f"Unexpected sha: {m_sha}"
+          with open(os.path.join(dest_dir, "denoiser_model.onnx"), "wb") as f:
+              f.write(m_bytes)
+
+          nupkg_url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
+          nupkg_bytes = urllib.request.urlopen(nupkg_url).read()
+          zf = zipfile.ZipFile(io.BytesIO(nupkg_bytes))
+          ort_bytes = zf.read("runtimes/win-x64/native/onnxruntime.dll")
+          ort_sha = hashlib.sha256(ort_bytes).hexdigest()
+          assert len(ort_bytes) == 12418080, f"Unexpected onnxruntime.dll size: {len(ort_bytes)}"
+          assert ort_sha == "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559", f"Unexpected sha: {ort_sha}"
+          with open(os.path.join(dest_dir, "onnxruntime.dll"), "wb") as f:
+              f.write(ort_bytes)
+          print("Payload verified OK")
+          '
+
+      - name: Build ClearMic v2.1.0 (CM_LEGACY_DF=1) and run static gates
+        run: |
+          CM_LEGACY_DF=1 bash v2.1.0/build-201.sh
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd v2.1.0
+          sha256sum ClearMic-2.1.0-full.exe ClearMic-2.1.0-slim.exe ClearMic-2.1.0-test.exe ClearMic-LiveProof.exe tools/upgrade-vbcable-b1-noreboot.ps1 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish Pre-Release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v2.1.0-rc1" }
+          $notes = @"
+          Pre-release for live Discord call proof on Intel i5-3570 (NO AVX2). Official v2.1.0 is NOT published yet.
+
+          - Shipped engine: DeepFilterNet (CM_LEGACY_DF=1), 0 AVX2/FMA/BMI2 instructions verified statically across all 4 exes.
+          - Includes upgrade-vbcable-b1-noreboot.ps1 (Path B1 Pack45 v3.3.1.7 zero-reboot upgrade) and ClearMic-LiveProof.exe.
+          "@
+          gh release view $tag -R $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag -R $env:GITHUB_REPOSITORY --clobber `
+              v2.1.0/ClearMic-2.1.0-full.exe `
+              v2.1.0/ClearMic-2.1.0-slim.exe `
+              v2.1.0/ClearMic-LiveProof.exe `
+              v2.1.0/tools/upgrade-vbcable-b1-noreboot.ps1 `
+              v2.1.0/SHA256SUMS.txt
+          } else {
+            gh release create $tag -R $env:GITHUB_REPOSITORY `
+              --prerelease `
+              --title "ClearMic $tag (Pre-Release for Live Discord Proof)" `
+              --notes $notes `
+              v2.1.0/ClearMic-2.1.0-full.exe `
+              v2.1.0/ClearMic-2.1.0-slim.exe `
+              v2.1.0/ClearMic-LiveProof.exe `
+              v2.1.0/tools/upgrade-vbcable-b1-noreboot.ps1 `
+              v2.1.0/SHA256SUMS.txt
+          }
