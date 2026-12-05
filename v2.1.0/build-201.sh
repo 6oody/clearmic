@@ -10,7 +10,8 @@
 #     if sherpa-onnx fails any gate on the VM before the Nov 19 bridge deadline.
 set -euo pipefail
 
-cd ~/workspace/sonar-lite/controller
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}/controller"
 
 MODE_FLAGS=""
 INC_FLAGS="-Iort-include"
@@ -116,25 +117,32 @@ echo "=== g++ self-test ==="
 x86_64-w64-mingw32-g++ ${CXXFLAGS} -mconsole -o ../ClearMic-2.1.0-test.exe clearmic_test.cpp engine2.cpp ${LIBS} > ../build-201-gpp-test.log 2>&1
 cat ../build-201-gpp-test.log
 
+echo "=== g++ live proof tool ==="
+x86_64-w64-mingw32-g++ -O2 -s -municode -static -finput-charset=UTF-8 -fwide-exec-charset=UTF-16LE -mconsole -o ../ClearMic-LiveProof.exe ../tools/live_proof.cpp -lole32 -loleaut32 -luuid -lavrt > ../build-201-gpp-liveproof.log 2>&1
+cat ../build-201-gpp-liveproof.log
+
 echo "=== verify sizes & hashes ==="
-ls -lh ../ClearMic-2.1.0-*.exe
-sha256sum ../ClearMic-2.1.0-*.exe
+ls -lh ../ClearMic-*.exe
+sha256sum ../ClearMic-*.exe
 
 echo "=== gate A: zero static onnx/sherpa PE imports ==="
-if x86_64-w64-mingw32-objdump -p ../ClearMic-2.1.0-full.exe ../ClearMic-2.1.0-slim.exe ../ClearMic-2.1.0-test.exe | grep -iE "DLL Name:.*(onnx|sherpa)"; then
+if x86_64-w64-mingw32-objdump -p ../ClearMic-2.1.0-full.exe ../ClearMic-2.1.0-slim.exe ../ClearMic-2.1.0-test.exe ../ClearMic-LiveProof.exe | grep -iE "DLL Name:.*(onnx|sherpa)"; then
     echo "FAIL: static onnx/sherpa import detected!"
     exit 1
 fi
-echo "PASS: zero static onnx/sherpa imports"
+echo "PASS: zero static onnx/sherpa imports across all 4 exes"
 
 echo "=== gate B: zero AVX2/FMA instructions in ClearMic binaries (+ sherpa DLL check) ==="
 AVX2_PAT='vfmadd|vfmsub|vfnmadd|vfnmsub|vperm2i128|vbroadcasti128|vinserti128|vextracti128|vpgather|vgathers|shlx|shrx|sarx|mulx|rorx'
-if x86_64-w64-mingw32-objdump -d ../ClearMic-2.1.0-full.exe | grep -E "${AVX2_PAT}" > ../build-201-avx2-exe.log; then
-    echo "FAIL: AVX2/FMA/BMI2 instruction found in ClearMic-2.1.0-full.exe!"
-    cat ../build-201-avx2-exe.log
-    exit 1
-fi
-echo "PASS: ClearMic-2.1.0-full.exe is 100% free of AVX2/FMA/BMI2"
+for bin in ../ClearMic-2.1.0-full.exe ../ClearMic-2.1.0-slim.exe ../ClearMic-2.1.0-test.exe ../ClearMic-LiveProof.exe; do
+    base=$(basename "$bin")
+    if x86_64-w64-mingw32-objdump -d "$bin" | grep -E "${AVX2_PAT}" > "../build-201-avx2-${base}.log"; then
+        echo "FAIL: AVX2/FMA/BMI2 instruction found in ${base}!"
+        cat "../build-201-avx2-${base}.log"
+        exit 1
+    fi
+    echo "PASS: ${base} is 100% free of AVX2/FMA/BMI2"
+done
 
 if [ "${CM_LEGACY_DF:-0}" != "1" ]; then
     if x86_64-w64-mingw32-objdump -d payload_full/sherpa-onnx-c-api.dll | grep -E "${AVX2_PAT}" > ../build-201-avx2-sherpa.log; then
@@ -145,7 +153,7 @@ if [ "${CM_LEGACY_DF:-0}" != "1" ]; then
 fi
 
 echo "=== gate C: zero leftover Sonar / C:-write / IPolicyConfig references ==="
-if grep -rn -iE "sonar|steelseries|agssetup|apoapi|ipolicyconfig|setdefaultendpoint|gettemppath|csidl_program_files" clearmic.cpp engine2.h engine2.cpp sherpa_loader.h clearmic_test.cpp clearmic.rc payload_table.inc; then
+if grep -rn -iE "sonar|steelseries|agssetup|apoapi|ipolicyconfig|setdefaultendpoint|gettemppath|csidl_program_files" clearmic.cpp engine2.h engine2.cpp sherpa_loader.h clearmic_test.cpp clearmic.rc payload_table.inc ../tools/live_proof.cpp ../tools/upgrade-vbcable-b1-noreboot.ps1; then
     echo "FAIL: forbidden legacy/C:/default-switch reference in source!"
     exit 1
 fi

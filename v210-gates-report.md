@@ -169,3 +169,47 @@ Post-move rebuild: `BUILD_201_OK`, full SHA changed only by the PE timestamp
 - `~/workspace/clearmic/probe/fc_sweep.py` (+ probe result: stopRms 0.045440 @ 0.94)
 - `~/workspace/sonar-lite/gate201shots/` (final-run GUI screenshots)
 - `~/workspace/clearmic/chain201/` (chain workdirs; final run: CHAIN_PASS)
+
+---
+
+## Rebuilt Release Candidate — `v2.1.0-rc1` (2026-12-05, GitHub Releases + Path B1 + LiveProof)
+
+Following owner authorization to use **GitHub Releases** (replacing Google Drive / expiring Muse bridge) and resolution of VB-Cable Path B to **B1 (in-place free Pack45 upgrade, zero reboot)**:
+
+### Artifacts (`v2.1.0/`, attached to GitHub Pre-Release `v2.1.0-rc1`)
+| file | bytes | SHA-256 |
+|---|---|---|
+| `ClearMic-2.1.0-full.exe` | 30,042,624 | `3d6938fe685cc32454f9d2d56d4c1e6b20a161515473d2cada2ca1943854b730` |
+| `ClearMic-2.1.0-slim.exe` | 491,520 | `e1541f2e79968df9900b3f45ed976c7c95d4777d4dbf0875028b2ede35314408` |
+| `ClearMic-2.1.0-test.exe` | 294,912 | `3407cf575c03585b53aa5ca9a07ac7eb546a5e798bcd367124837a7104896495` |
+| `ClearMic-LiveProof.exe` | 235,520 | `45af946cbc78128bfd8663a0c0394142f6fbbb9f608964bb625a14f7cecc857b` |
+| `tools/upgrade-vbcable-b1-noreboot.ps1` | 11,889 | `90053787982fd2da04d90bb7305892a17bcdec580517cc2466d714a344dc60d3` |
+
+Proven embedded payload binaries (`CM_LEGACY_DF=1`, DeepFilterNet):
+- `denoiser_model.onnx`: `17,132,966` B, SHA-256 `67f0a4102d33edaf6566460714ba59c57e666e90c776eabca27606adab664f18`
+- `onnxruntime.dll` (v1.22.0): `12,418,080` B, SHA-256 `579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559`
+
+### Code & Tool Changes Since Prior Commit
+1. **Reconciled Builder Fixes #1 & #2 into git:**
+   - `v2.1.0/controller/engine2.h`: applied `fc *= 0.75;` (was still `0.94` in git, which failed the 12 kHz >34 dB stopband test on initial check).
+   - `v2.1.0/controller/engine2.cpp`: applied post-inference `!std::isfinite(frameOut[i]) -> 0.0f` scrub in `Engine::WorkLoop`.
+2. **GitHub Releases updater channel (`v2.1.0/controller/clearmic.cpp`):**
+   - `kManifestUrl` -> `https://github.com/6oody/clearmic/releases/latest/download/version.json`
+   - `kFullExeUrl` -> `https://github.com/6oody/clearmic/releases/latest/download/ClearMic-full.exe`
+   - `HttpDownloadRaw`: enabled TLS 1.2 + TLS 1.3 (`WINHTTP_OPTION_SECURE_PROTOCOLS`), 30 s receive timeout, 4096-wchar URL path buffer, `ClearMic/2.1.0` User-Agent.
+3. **Resolved Path B -> B1 zero-reboot upgrade (`v2.1.0/tools/upgrade-vbcable-b1-noreboot.ps1`):**
+   - Verified `VBCABLE_Driver_Pack45.zip` (`vbMmeCable64_win10.inf`, `DriverVer = 10/07/2024,3.3.1.7`) keeps `HardwareId = VBAudioVACWDM`, `ServiceName = VBAudioVACMME`, and `"CABLE Input"` / `"CABLE Output"` names intact while changing driver binary path to `%13%\vbaudio_cable64_win10.sys`.
+   - Stops `Audiosrv` / `AudioEndpointBuilder` and disables `VBAudioVACWDM` until `VBAudioVACMME` reaches `STOPPED`, swaps via `newdev.dll!UpdateDriverForPlugAndPlayDevicesW` (or `pnputil /add-driver /install`), restarts audio services in a `finally` block, copies `VBCABLE_ControlPanel.exe` next to the script, and prints exact `Latency = 3 x max buffer` tuning steps. Keeps all working/temp files off `C:`.
+4. **Live Discord proof tool (`v2.1.0/tools/live_proof.cpp` -> `ClearMic-LiveProof.exe`):**
+   - Measures `--cable-latency` (`CABLE Input -> CABLE Output` pulse transit) and `--record [seconds]` (simultaneous physical mic + `CABLE Output` capture during a live Discord call, producing `proof-raw-mic.wav`, `proof-clean-cable.wav`, cross-correlated latency ms, noise reduction dB, speech/clipping/dropout metrics, and `df-log.txt` tail into `proof-report.txt` inside `ExeDir()`).
+
+### Lab Gates Verification (`v2.1.0-rc1`)
+- **Gate A (`BUILD_201_OK`)**: compiled with MinGW-w64 GCC 13 (`CM_LEGACY_DF=1`); zero static `onnx`/`sherpa` imports across all 4 exes; **0 AVX2/FMA/BMI2 instructions** in `ClearMic-2.1.0-full.exe`, `ClearMic-2.1.0-slim.exe`, `ClearMic-2.1.0-test.exe`, and `ClearMic-LiveProof.exe` (`objdump -d`); source & binary string audits clean.
+- **Gate B (`GATE_201_PASS`, `SELFTEST_PASS` 15/15)**: Wine GUI install/toggle/close (`WINDOW_GONE`), installed `ClearMic.exe` SHA matches `3d6938fe…`, `df-log.txt` confirms `Work: loaded (DeepFilterNet ORT session ready)`, `ClearMic-2.1.0-test.exe` passes **15/15** (`Checks: 15, Failures: 0`), `ClearMic-LiveProof.exe --help` clean.
+- **Gate C (`CHAIN_PASS`)**: local HTTP (`127.0.0.1:18921`) `v2.0.0 -> v2.1.0` self-update replaced `ClearMic.exe` byte-identically (`3d6938fe…`) in 6 s with `apply-update payload sync` and zero `.new` leftovers.
+- **Gate D (`SAFE`)**: 0 `C:` writes, 0 Sonar/sherpa/Drive strings in UTF-16LE or ASCII, 0 default-device switching.
+
+### Live Proof & Publish Status
+- **Lab gates only — NOT live proof.** Real-mic + live Discord call latency/quality proof (`ClearMic-LiveProof.exe` + `df-log.txt` on the owner's Intel i5-3570 PC) is **PENDING**.
+- Official **`v2.1.0`** GitHub Release is **NOT published yet** — only pre-release **`v2.1.0-rc1`** (`--prerelease`) is posted for owner testing until live proof passes and explicit publish approval is given.
+

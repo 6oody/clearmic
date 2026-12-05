@@ -137,8 +137,8 @@ struct RateConv {
         if (tabIn == inRate && tabOut == outRate && !tab.empty()) return;
         tab.assign((size_t)kPhases * kTaps, 0.0f);
         double fc = 0.5 * (outRate < inRate ? (double)outRate / (double)inRate : 1.0);
-        // Slightly pull back cutoff (0.94 * Nyquist) to suppress aliasing near 8 kHz.
-        fc *= 0.94;
+        // Pull back cutoff (0.75 * Nyquist) so 16-tap Blackman stopband attenuation >34 dB (~38.1 dB @ 12 kHz).
+        fc *= 0.75;
         const double pi = 3.14159265358979323846;
         for (int p = 0; p < kPhases; p++) {
             double frac = (double)p / (double)kPhases;

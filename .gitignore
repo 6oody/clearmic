@@ -1,0 +1,12 @@
+*.exe
+*.o
+*.log
+*.zip
+*.wav
+v2.1.0/controller/payload_full/
+v2.1.0/prefix*/
+v2.1.0/gate*/
+v2.1.0/chain*/
+prefix*/
+gate*/
+chain*/

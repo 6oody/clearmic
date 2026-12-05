@@ -33,9 +33,9 @@
 #endif
 static const wchar_t* kVersion = CM_VERSION;
 static const wchar_t* kManifestUrl =
-    L"https://drive.usercontent.google.com/download?id=1gkl5KYqdrxorp_ishVDbH5JpcvsAjBY5&export=download";
+    L"https://github.com/6oody/clearmic/releases/latest/download/version.json";
 static const wchar_t* kFullExeUrl =
-    L"https://drive.usercontent.google.com/download?id=1mX_QlysjcV0PB8bPgU-jjVrsCZqZXQmc&export=download";
+    L"https://github.com/6oody/clearmic/releases/latest/download/ClearMic-full.exe";
 
 #define WM_INSTALL_DONE    (WM_APP + 1)
 #define WM_UPDATE_STATUS   (WM_APP + 2)
@@ -842,14 +842,19 @@ static void PostStatus(const std::wstring& s) {
 
 static bool HttpDownloadRaw(const std::wstring& url, const std::wstring& dest, bool toFile, std::string& body, std::wstring* contentType) {
     URL_COMPONENTSW uc = { sizeof(uc) };
-    wchar_t host[256], path[2048];
+    wchar_t host[256], path[4096];
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
-    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2048;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 4096;
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
-    HINTERNET hSes = WinHttpOpen(L"ClearMic-Updater", WINHTTP_ACCESS_TYPE_NO_PROXY,
+    HINTERNET hSes = WinHttpOpen(L"ClearMic/2.1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
                                  WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSes) return false;
-    WinHttpSetTimeouts(hSes, 5000, 5000, 5000, 10000);
+    WinHttpSetTimeouts(hSes, 5000, 10000, 10000, 30000);
+    DWORD protos = 0x00000800 | 0x00002000; // TLS 1.2 | TLS 1.3
+    if (!WinHttpSetOption(hSes, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos))) {
+        protos = 0x00000800; // TLS 1.2
+        WinHttpSetOption(hSes, WINHTTP_OPTION_SECURE_PROTOCOLS, &protos, sizeof(protos));
+    }
     bool ok = false;
     HINTERNET hCon = WinHttpConnect(hSes, std::wstring(host, uc.dwHostNameLength).c_str(), uc.nPort, 0);
     if (hCon) {
