@@ -1,0 +1,5 @@
+// GENERATED — contingency payload table for -DCM_LEGACY_DF (Items 1 + 2 with v2.0.0 DF model).
+static const PayloadItem kPayload[] = {
+    {203, L"denoiser_model.onnx", 17132966},
+    {218, L"onnxruntime.dll", 12418080},
+};

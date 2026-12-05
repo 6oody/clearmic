@@ -1,0 +1,7 @@
+// ClearMic v2.1.0 contingency resources (Items 1 + 2 with legacy DeepFilterNet if Item 3 fails gates).
+#include <windows.h>
+
+1 ICON "clearmic.ico"
+
+203 RCDATA "payload_full/denoiser_model.onnx"
+218 RCDATA "payload_full/onnxruntime.dll"
