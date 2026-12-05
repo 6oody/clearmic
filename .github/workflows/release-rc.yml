@@ -31,32 +31,40 @@ jobs:
             unzip
 
       - name: Download and verify proven payload binaries
+        shell: pwsh
         run: |
-          python3 -c '
-          import io, os, zipfile, urllib.request, hashlib
+          $ErrorActionPreference = 'Stop'
+          $destDir = "v2.1.0/controller/payload_full"
+          New-Item -ItemType Directory -Force -Path $destDir | Out-Null
 
-          dest_dir = "v2.1.0/controller/payload_full"
-          os.makedirs(dest_dir, exist_ok=True)
+          $mUrl = "https://raw.githubusercontent.com/outspeed-ai/dfnstream-py/main/src/dfnstream_py/onnx/denoiser_model.onnx"
+          $mOut = Join-Path $destDir "denoiser_model.onnx"
+          Invoke-WebRequest -Uri $mUrl -OutFile $mOut -UseBasicParsing
+          $mSize = (Get-Item $mOut).Length
+          $mSha = (Get-FileHash $mOut -Algorithm SHA256).Hash.ToLower()
+          if ($mSize -ne 17132966 -or $mSha -ne "67f0a4102d33edaf6566460714ba59c57e666e90c776eabca27606adab664f18") {
+            throw "denoiser_model.onnx mismatch: size=$mSize sha=$mSha"
+          }
 
-          m_url = "https://raw.githubusercontent.com/outspeed-ai/dfnstream-py/main/src/dfnstream_py/onnx/denoiser_model.onnx"
-          m_bytes = urllib.request.urlopen(m_url).read()
-          m_sha = hashlib.sha256(m_bytes).hexdigest()
-          assert len(m_bytes) == 17132966, f"Unexpected denoiser_model size: {len(m_bytes)}"
-          assert m_sha == "67f0a4102d33edaf6566460714ba59c57e666e90c776eabca27606adab664f18", f"Unexpected sha: {m_sha}"
-          with open(os.path.join(dest_dir, "denoiser_model.onnx"), "wb") as f:
-              f.write(m_bytes)
-
-          nupkg_url = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
-          nupkg_bytes = urllib.request.urlopen(nupkg_url).read()
-          zf = zipfile.ZipFile(io.BytesIO(nupkg_bytes))
-          ort_bytes = zf.read("runtimes/win-x64/native/onnxruntime.dll")
-          ort_sha = hashlib.sha256(ort_bytes).hexdigest()
-          assert len(ort_bytes) == 12418080, f"Unexpected onnxruntime.dll size: {len(ort_bytes)}"
-          assert ort_sha == "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559", f"Unexpected sha: {ort_sha}"
-          with open(os.path.join(dest_dir, "onnxruntime.dll"), "wb") as f:
-              f.write(ort_bytes)
-          print("Payload verified OK")
-          '
+          $nupkgUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.22.0/microsoft.ml.onnxruntime.1.22.0.nupkg"
+          $nupkgPath = Join-Path $env:RUNNER_TEMP "ort.nupkg"
+          Invoke-WebRequest -Uri $nupkgUrl -OutFile $nupkgPath -UseBasicParsing
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkgPath)
+          try {
+            $entry = $zip.GetEntry("runtimes/win-x64/native/onnxruntime.dll")
+            if (-not $entry) { throw "onnxruntime.dll entry not found in nupkg" }
+            $ortOut = Join-Path $destDir "onnxruntime.dll"
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $ortOut, $true)
+          } finally {
+            $zip.Dispose()
+          }
+          $ortSize = (Get-Item $ortOut).Length
+          $ortSha = (Get-FileHash $ortOut -Algorithm SHA256).Hash.ToLower()
+          if ($ortSize -ne 12418080 -or $ortSha -ne "579b636403983254346a5c1d80bd28f1519cd1e284cd204f8d4ff41f8d711559") {
+            throw "onnxruntime.dll mismatch: size=$ortSize sha=$ortSha"
+          }
+          Write-Host "Payload verified OK"
 
       - name: Build ClearMic v2.1.0 (CM_LEGACY_DF=1) and run static gates
         run: |
