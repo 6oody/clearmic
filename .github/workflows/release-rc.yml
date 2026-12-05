@@ -68,6 +68,11 @@ jobs:
 
       - name: Build ClearMic v2.1.0 (CM_LEGACY_DF=1) and run static gates
         run: |
+          mkdir -p /tmp/mingw-shim
+          ln -sf "$(command -v g++)" /tmp/mingw-shim/x86_64-w64-mingw32-g++
+          ln -sf "$(command -v windres)" /tmp/mingw-shim/x86_64-w64-mingw32-windres
+          ln -sf "$(command -v objdump)" /tmp/mingw-shim/x86_64-w64-mingw32-objdump
+          export PATH="/tmp/mingw-shim:$PATH"
           CM_LEGACY_DF=1 bash v2.1.0/build-201.sh
 
       - name: Generate SHA256SUMS.txt
