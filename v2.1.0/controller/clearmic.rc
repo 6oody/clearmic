@@ -1,10 +1,7 @@
-// ClearMic v2.1.0 resources: app icon + embedded GTCRN/sherpa-onnx payload.
-// All 17 legacy driver / APO RCDATA entries (200-202, 204-217) are removed.
-// Note: build-201.sh verifies/regenerates this file and payload_table.inc.
+// ClearMic v2.1.0 resources (contingency DF mode).
 #include <windows.h>
 
 1 ICON "clearmic.ico"
 
-203 RCDATA "payload_full/gtcrn_simple.onnx"
+203 RCDATA "payload_full/denoiser_model.onnx"
 218 RCDATA "payload_full/onnxruntime.dll"
-219 RCDATA "payload_full/sherpa-onnx-c-api.dll"

@@ -948,6 +948,9 @@ void Engine::WorkLoop() {
                 stop_.store(true);
                 break;
             }
+            for (int i = 0; i < kFrame; i++) {
+                if (!std::isfinite(frameOut[i])) frameOut[i] = 0.0f;
+            }
 
             __int64 us = (q1.QuadPart - q0.QuadPart) * 1000000LL / qpf.QuadPart;
             procTotalUs += us;

@@ -15,17 +15,18 @@ set -x
 pkill Xvfb 2>/dev/null || true
 sleep 1
 
-cd ~/workspace/sonar-lite
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "${SCRIPT_DIR}"
 df -h .
 
 FULL_SHA=$(sha256sum ClearMic-2.1.0-full.exe | awk '{print $1}')
 echo "Expected installed SHA256: $FULL_SHA"
 
-rm -rf prefix201 gate201 gate201shots gate201.log gate201-test.log
+rm -rf prefix201 gate201 gate201shots gate201.log gate201-test.log gate201-liveproof.log
 mkdir -p gate201 gate201shots
 cp ClearMic-2.1.0-full.exe gate201/
 
-export WINEPREFIX=$HOME/workspace/sonar-lite/prefix201
+export WINEPREFIX="${SCRIPT_DIR}/prefix201"
 export DISPLAY=:99
 Xvfb :99 -screen 0 1280x800x24 > /tmp/xvfb201.log 2>&1 &
 sleep 2
@@ -75,5 +76,12 @@ wine ./ClearMic-2.1.0-test.exe > ../gate201-test.log 2>&1
 cat ../gate201-test.log
 grep -F "SELFTEST_PASS" ../gate201-test.log > /dev/null || { echo "GATE_FAIL: self-test failed!"; exit 1; }
 
+echo "--- Run ClearMic-LiveProof.exe --help smoke test ---"
+wine ../ClearMic-LiveProof.exe --help > ../gate201-liveproof.log 2>&1
+cat ../gate201-liveproof.log
+
+cd "${SCRIPT_DIR}"
 pkill Xvfb 2>/dev/null || true
+wineserver -k 2>/dev/null || true
+rm -rf prefix201
 echo "GATE_201_PASS"
