@@ -44,7 +44,7 @@ namespace cm2 {
 static const int kFrame = 512;        // 10.67 ms @ 48 kHz mono (DeepFilterNet contingency)
 static const int kState = 46136;      // DF recurrent state floats
 static const int kWarmFrames = 192;   // ~2.05 s DF zero-gate warm-up
-static const int kDryDelay48 = 960;   // 20.0 ms DF STFT+lookahead phase alignment
+static const int kDryDelay48 = 1536;  // 32 ms: measured 3-hop lag of shipped graph (tests/df_probe.py)
 static const wchar_t* const kEngineName = L"DeepFilterNet";
 static const wchar_t* const kModelFileName = L"denoiser_model.onnx";
 #else
@@ -69,6 +69,7 @@ static const size_t kUnderrunPad48  = 128;                      // 2.67 ms minim
 struct Frame {
     float raw[kFrame];
     float den[kFrame];
+    ULONGLONG capturedAtMs = 0;
     bool warmed = false; // false during warm-up: render raw mic, never silence
 };
 

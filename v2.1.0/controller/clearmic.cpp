@@ -26,6 +26,7 @@
 #include <cmath>
 #include <onnxruntime_c_api.h>
 #include "engine2.h"
+#include "call_ui.h"
 
 // ---------------- Version & update channel ----------------
 #ifndef CM_VERSION
@@ -431,11 +432,48 @@ static void ResolveMicTarget() {
 }
 
 // ---------------- Live physical mic meter ----------------
-static volatile float g_meterPeak = 0.0f;
-static volatile float g_meterDisp = 0.0f;
-static volatile bool  g_meterStop = false;
-static volatile bool  g_meterRebind = false;
+static std::atomic<float> g_meterPeak{0.f};
+static std::atomic<bool> g_meterStop{false}, g_meterRebind{false}, g_meterReady{false};
+static callui::Levels g_levels;
+static float g_meterDisp = 0.f;
+static std::wstring g_levelHint;
 static HANDLE         g_meterThread = nullptr;
+
+static callui::Cable g_cable = callui::Cable::Unknown;
+
+// Read both endpoints without touching system defaults, gain or mute.
+static callui::Cable CheckCable() {
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                 __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en)
+        return callui::Cable::Unknown;
+    auto state = callui::Cable::Available;
+    for (auto flow : {eRender, eCapture}) {
+        IMMDevice* dev = cm2::FindNamedEndpoint(en, flow,
+                            flow == eRender ? L"CABLE Input" : L"CABLE Output", nullptr);
+        if (!dev) { state = callui::Cable::Missing; break; }
+        IAudioEndpointVolume* vol = nullptr;
+        BOOL muted = FALSE;
+        float level = 0;
+        const HRESULT result = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
+                                             nullptr, (void**)&vol);
+        dev->Release();
+        if (FAILED(result) || !vol) {
+            if (state == callui::Cable::Available) state = callui::Cable::Unknown;
+            continue;
+        }
+        const auto muteResult = vol->GetMute(&muted);
+        const auto levelResult = vol->GetMasterVolumeLevelScalar(&level);
+        vol->Release();
+        if (SUCCEEDED(muteResult) && muted) state = callui::Cable::Muted;
+        else if (SUCCEEDED(levelResult) && level <= 0.f && state != callui::Cable::Muted)
+            state = callui::Cable::Zero;
+        else if ((FAILED(muteResult) || FAILED(levelResult)) && state == callui::Cable::Available)
+            state = callui::Cable::Unknown;
+    }
+    en->Release();
+    return state;
+}
 
 static void PostMicName(const std::wstring& n) {
     if (g_hwnd) PostMessageW(g_hwnd, WM_MIC_NAME, 0, (LPARAM)new std::wstring(n));
@@ -496,8 +534,8 @@ static DWORD WINAPI MeterThread(LPVOID) {
                 if (SUCCEEDED(ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, wf, nullptr))) {
                     IAudioCaptureClient* cap = nullptr;
                     if (SUCCEEDED(ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cap)) && cap) {
-                        ac->Start();
-                        while (!g_meterStop && !g_meterRebind) {
+                        g_meterReady = SUCCEEDED(ac->Start());
+                        while (g_meterReady && !g_meterStop && !g_meterRebind) {
                             UINT32 packet = 0;
                             if (FAILED(cap->GetNextPacketSize(&packet))) break;
                             if (packet == 0) { Sleep(15); continue; }
@@ -507,13 +545,15 @@ static DWORD WINAPI MeterThread(LPVOID) {
                                 if (FAILED(cap->GetBuffer(&data, &got, &flags, nullptr, nullptr))) { err = true; break; }
                                 if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && data && got) {
                                     float p = PacketPeak(wf, data, got);
-                                    if (p > g_meterPeak) g_meterPeak = p;
+                                    float prior = g_meterPeak.load();
+                                    while (prior < p && !g_meterPeak.compare_exchange_weak(prior, p)) {}
                                 }
                                 cap->ReleaseBuffer(got);
                                 if (FAILED(cap->GetNextPacketSize(&packet))) packet = 0;
                             }
                             if (err) break;
                         }
+                        g_meterReady = false;
                         ac->Stop();
                         cap->Release();
                     }
@@ -1179,7 +1219,7 @@ static void DrawAll(HDC dc, const RECT& client) {
         DeleteObject(kp);
 
         RECT subTop = {56, 76, 624, 98};
-        DrawTextIn(dc, L"Suppresses background noise live into virtual microphone (CABLE Output).",
+        DrawTextIn(dc, callui::route(g_on, g_engine.IsWarmed(), g_pct),
                    subTop, g_fontSub, C_LABEL, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
 
         // Strength slider track + fill + knob
@@ -1203,9 +1243,13 @@ static void DrawAll(HDC dc, const RECT& client) {
         DeleteObject(np);
 
         RECT lo = {kTrackX0, 166, 200, 188};
-        DrawTextIn(dc, L"Off", lo, g_fontLabel, C_LABEL, DT_SINGLELINE | DT_LEFT);
+        DrawTextIn(dc, L"Raw", lo, g_fontLabel, C_LABEL, DT_SINGLELINE | DT_LEFT);
         RECT hi = {480, 166, kTrackX1, 188};
         DrawTextIn(dc, L"Max", hi, g_fontLabel, C_LABEL, DT_SINGLELINE | DT_RIGHT);
+
+        RECT cableHint = {56, 191, 624, 216};
+        DrawTextIn(dc, callui::advice(g_cable), cableHint, g_fontSub, C_LABEL,
+                   DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
 
         // Divider 1
         RECT dv = {56, 222, 624, 223};
@@ -1260,6 +1304,8 @@ static void DrawAll(HDC dc, const RECT& client) {
         RECT pt3 = {56, 356, 560, 386};
         DrawTextIn(dc, L"MICROPHONE", pt3, g_fontTitle, C_TITLE, DT_SINGLELINE | DT_VCENTER | DT_LEFT);
         SetTextCharacterExtra(dc, 0);
+        RECT level = {204, 356, 624, 386};
+        DrawTextIn(dc, g_levelHint, level, g_fontSub, C_TITLE, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
         RECT nmr = {56, 388, 592, 412};
         DrawTextIn(dc, g_micName.empty() ? L"Detecting microphone..." : g_micName, nmr, g_fontSub, C_TITLE,
                    DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
@@ -1275,12 +1321,12 @@ static void DrawAll(HDC dc, const RECT& client) {
         DeleteObject(tp);
 
         FillRound(dc, kMeter, 4, RGB(34, 35, 41), RGB(34, 35, 41));
-        float lv = g_meterDisp; if (lv > 1.0f) lv = 1.0f; if (lv < 0.0f) lv = 0.0f;
+        float lv = (g_levels.db + 60) / 60.f;
         if (lv > 0.01f) {
             int w = (int)((kMeter.right - kMeter.left) * lv);
             if (w < 6) w = 6;
             RECT fr = {kMeter.left, kMeter.top, kMeter.left + w, kMeter.bottom};
-            COLORREF fc = lv > 0.85f ? RGB(239, 68, 68) : C_ORANGE;
+            COLORREF fc = g_levels.db >= -1 ? RGB(239, 68, 68) : C_ORANGE;
             FillRound(dc, fr, 4, fc, fc);
         }
     }
@@ -1550,10 +1596,29 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_TIMER: {
-        float t = g_meterPeak; g_meterPeak = 0.0f;
+        const auto now = GetTickCount64();
+        static ULONGLONG nextCheck = 0;
+        if (!g_installMode && now >= nextCheck) {
+            g_cable = CheckCable();
+            nextCheck = now + 3000;
+            RECT setup = {56, 76, 624, 216};
+            InvalidateRect(hwnd, &setup, FALSE);
+        }
+        float t = g_meterPeak.exchange(0.f);
         float d = g_meterDisp * 0.72f;
         g_meterDisp = t > d ? t : d;
-        InvalidateRect(hwnd, &kMeter, FALSE);
+        if (g_meterReady && !g_meterRebind) {
+            g_levels.sample(g_meterDisp, now);
+            g_levelHint = g_levels.hint(now);
+            if (g_levelHint.empty()) g_levelHint = g_levels.db <= -60 ? L"Below -60 dBFS" :
+                std::to_wstring(g_levels.db) + L" dBFS";
+        } else {
+            g_meterDisp = 0.f;
+            g_levels = {};
+            g_levelHint = L"Meter unavailable - check mic access";
+        }
+        RECT meterArea = {56, 356, 624, 432};
+        InvalidateRect(hwnd, &meterArea, FALSE);
         return 0;
     }
 
