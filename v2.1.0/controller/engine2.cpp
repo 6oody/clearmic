@@ -1,5 +1,6 @@
 // ClearMic v2.1.0 engine implementation (see engine2.h).
 #include "engine2.h"
+#include "continuity.h"
 #include <initguid.h>
 #include <propidl.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -717,6 +718,12 @@ DWORD WINAPI Engine::RenThread(LPVOID p) { ((Engine*)p)->RenLoop(false); return 
 DWORD WINAPI Engine::TapThread(LPVOID p) { ((Engine*)p)->RenLoop(true); return 0; }
 
 // ---- Capture thread ---------------------------------------------------
+// Do not replay old microphone samples after a stalled inference or sink.
+// This bounds queue age, not end-to-end latency.
+static bool IsExpired(const Frame& f, ULONGLONG now) {
+    return now - f.capturedAtMs > 120;
+}
+
 void Engine::CapLoop() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     DWORD mmTask = 0;
@@ -827,13 +834,11 @@ void Engine::CapLoop() {
             }
             while (frameBuf.size() >= (size_t)kFrame) {
                 Frame f;
+                f.capturedAtMs = GetTickCount64();
                 memcpy(f.raw, frameBuf.data(), kFrame * sizeof(float));
                 frameBuf.erase(frameBuf.begin(), frameBuf.begin() + kFrame);
                 if (!ringCap_.push(f)) {
-                    Frame drop;
-                    ringCap_.pop(drop);
-                    ringCap_.push(f);
-                    LogThrottled(lastDropLog, L"Cap: ring full, dropped oldest frame");
+                    LogThrottled(lastDropLog, L"Cap: ring full, dropped incoming frame");
                 }
             }
             if (FAILED(capSvc->GetNextPacketSize(&packet))) packet = 0;
@@ -907,6 +912,18 @@ void Engine::WorkLoop() {
         }
         Frame in;
         while (ringCap_.pop(in) && !stop_.load()) {
+            // Only the consumer may advance the read cursor. Bound catch-up
+            // after startup or a stall to two hops instead of replaying stale audio.
+            unsigned backlog = ringCap_.depth();
+            if (backlog > 1) {
+                for (unsigned n = 1; n < backlog; ++n) ringCap_.pop(in);
+                LogThrottled(lastDropLog, L"Work: skipped stale capture hops=" +
+                             std::to_wstring(backlog - 1));
+            }
+            if (IsExpired(in, GetTickCount64())) {
+                LogThrottled(lastDropLog, L"Work: discarded expired capture frame");
+                continue;
+            }
             memcpy(frameIn, in.raw, kFrame * sizeof(float));
             LARGE_INTEGER q0, q1;
             QueryPerformanceCounter(&q0);
@@ -988,18 +1005,17 @@ void Engine::WorkLoop() {
                 out.warmed = true;
             }
 
+            out.capturedAtMs = in.capturedAtMs;
+            if (IsExpired(out, GetTickCount64())) {
+                LogThrottled(lastDropLog, L"Work: discarded expired inference output");
+                continue;
+            }
             if (!ringCable_.push(out)) {
-                Frame drop;
-                ringCable_.pop(drop);
-                ringCable_.push(out);
-                LogThrottled(lastDropLog, L"Work: cable ring full, replaced oldest frame");
+                LogThrottled(lastDropLog, L"Work: cable ring full, dropped incoming frame");
             }
             if (tapOn_.load()) {
                 if (!ringTap_.push(out)) {
-                    Frame drop;
-                    ringTap_.pop(drop);
-                    ringTap_.push(out);
-                    LogThrottled(lastDropLog, L"Work: tap ring full, replaced oldest frame");
+                    LogThrottled(lastDropLog, L"Work: tap ring full, dropped incoming frame");
                 }
             }
         }
@@ -1032,22 +1048,19 @@ void Engine::RenLoop(bool tap) {
     ComPtr<IMMDevice> dev;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> svc;
-    ComPtr<IAudioEndpointVolume> vol;
     WAVEFORMATEX* wf = nullptr;
     SharedStreamInfo renInfo;
     HANDLE renEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     FrameRing<8>& ring = tap ? ringTap_ : ringCable_;
     std::atomic<bool>& reacq = tap ? reacqTap_ : reacqRen_;
     RateConv conv;
-    float lastTail[kUnderrunPad48] = {};
-    bool haveLast = false;
-    int consecUnderruns = 0;
+    Continuity continuity;
     float gain = 0.0f;
-    ULONGLONG lastDropLog = 0, lastWatchLog = 0, lastWatchTick = 0;
+    ULONGLONG lastDropLog = 0;
     bool opened = false;
 
     auto openDev = [&]() -> bool {
-        dev.reset(); client.reset(); svc.reset(); vol.reset();
+        dev.reset(); client.reset(); svc.reset();
         if (wf) { CoTaskMemFree(wf); wf = nullptr; }
         IMMDevice* d = nullptr;
         if (tap) {
@@ -1069,13 +1082,8 @@ void Engine::RenLoop(bool tap) {
             Log(tap ? L"Tap: GetService(IAudioRenderClient) failed" : L"Ren: GetService(IAudioRenderClient) failed");
             return false;
         }
-        if (!tap) {
-            d->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)vol.out());
-        }
         conv.Reset(48000, (int)wf->nSamplesPerSec);
-        haveLast = false;
-        consecUnderruns = 0;
-        memset(lastTail, 0, sizeof(lastTail));
+        continuity = Continuity{};
 
         // Prime one single period of silence before Start() so the very first
         // 2.67 ms callback never triggers a cold-start glitch on WASAPI.
@@ -1103,26 +1111,9 @@ void Engine::RenLoop(bool tap) {
 
     auto closeDev = [&]() {
         if (client.ok()) client->Stop();
-        dev.reset(); client.reset(); svc.reset(); vol.reset();
+        dev.reset(); client.reset(); svc.reset();
         if (wf) { CoTaskMemFree(wf); wf = nullptr; }
         opened = false;
-    };
-
-    auto watchdog = [&]() {
-        if (tap || !vol.ok()) return;
-        ULONGLONG now = GetTickCount64();
-        if (now - lastWatchTick < 1000) return;
-        lastWatchTick = now;
-        BOOL muted = FALSE;
-        if (SUCCEEDED(vol->GetMute(&muted)) && muted) {
-            vol->SetMute(FALSE, nullptr);
-            LogThrottled(lastWatchLog, L"Ren: watchdog unmuted CABLE Input");
-        }
-        float v = 0.0f;
-        if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&v)) && v < 0.99f) {
-            vol->SetMasterVolumeLevelScalar(1.0f, nullptr);
-            LogThrottled(lastWatchLog, L"Ren: watchdog restored CABLE Input volume to 1.0");
-        }
     };
 
     const double kSmoothA = 1.0 - exp(-1.0 / (0.01 * 48000.0));
@@ -1157,7 +1148,6 @@ void Engine::RenLoop(bool tap) {
             closeDev();
             continue;
         }
-        watchdog();
 
         HANDLE evs[2] = {renEv, ring.event()};
         DWORD waitMs = renInfo.eventDriven ? 25 : 3;
@@ -1200,6 +1190,7 @@ void Engine::RenLoop(bool tap) {
                 conv.Trim((size_t)(kJitterTarget48 * (size_t)conv.inRate / 48000u));
             }
             if (dropped > 0) {
+                continuity.discontinuity();
                 LogThrottled(lastDropLog, (tap ? L"Tap: " : L"Ren: ") +
                     std::wstring(L"queued48=") + std::to_wstring(queued48) +
                     L", dropped " + std::to_wstring(dropped) + L" frame(s) (clock drift)");
@@ -1211,7 +1202,10 @@ void Engine::RenLoop(bool tap) {
         while (conv.availOut() < (size_t)space) {
             Frame f;
             if (ring.pop(f)) {
-                consecUnderruns = 0;
+                if (IsExpired(f, GetTickCount64())) {
+                    continuity.discontinuity();
+                    continue;
+                }
                 float mixed[kFrame];
                 for (int i = 0; i < kFrame; i++) {
                     gain += (float)(((double)target - (double)gain) * kSmoothA);
@@ -1219,22 +1213,15 @@ void Engine::RenLoop(bool tap) {
                     if (!f.warmed) gain = 0.0f;
                     mixed[i] = f.raw[i] * (1.0f - g) + f.den[i] * g;
                 }
-                memcpy(lastTail, mixed + (kFrame - kUnderrunPad48), kUnderrunPad48 * sizeof(float));
-                haveLast = true;
+                continuity.audio(mixed, kFrame);
                 conv.push(mixed, kFrame);
             } else {
                 // Ring currently empty: pad ONLY a small 128-sample slice (2.67 ms)
                 // so when the next worker hop arrives there is <2.7 ms ahead of it.
                 float pad[kUnderrunPad48];
-                if (haveLast && consecUnderruns < 6) {
-                    consecUnderruns++;
-                    float atten = 1.0f;
-                    for (int k = 0; k < consecUnderruns; k++) atten *= 0.75f;
-                    for (size_t i = 0; i < kUnderrunPad48; i++) pad[i] = lastTail[i] * atten;
+                if (continuity.silence(pad, kUnderrunPad48)) {
                     LogThrottled(lastDropLog, (tap ? L"Tap: " : L"Ren: ") +
-                        std::wstring(L"ring dry, padded 128 samples (clock drift)"));
-                } else {
-                    memset(pad, 0, sizeof(pad));
+                        std::wstring(L"ring dry, fading to silence"));
                 }
                 conv.push(pad, kUnderrunPad48);
             }

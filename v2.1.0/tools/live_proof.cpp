@@ -22,12 +22,20 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include "live_proof_analysis.h"
 
 static const IID kIidAudioClient3 =
     {0x7ED4EE07, 0x8E67, 0x4CD4, {0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42}};
 
 class ICmAudioClient3 : public IAudioClient {
 public:
+    // IAudioClient2 slots (15..17)
+    virtual HRESULT STDMETHODCALLTYPE IsOffloadCapable(int Category, BOOL* pbOffloadCapable) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetClientProperties(const void* pProperties) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetBufferSizeLimits(
+        const WAVEFORMATEX* pFormat, BOOL bEventDriven,
+        REFERENCE_TIME* phnsMinBufferDuration, REFERENCE_TIME* phnsMaxBufferDuration) = 0;
+    // IAudioClient3 slots (18..20)
     virtual HRESULT STDMETHODCALLTYPE GetSharedModeEnginePeriod(
         const WAVEFORMATEX* pFormat, UINT32* pDefaultPeriodInFrames,
         UINT32* pFundamentalPeriodInFrames, UINT32* pMinPeriodInFrames,
@@ -374,7 +382,7 @@ static bool WriteWav48kMono16(const std::wstring& path, const std::vector<float>
         {'d','a','t','a'}, dataBytes
     };
     DWORD wr = 0;
-    WriteFile(f, &hdr, sizeof(hdr), &wr, nullptr);
+    bool ok = WriteFile(f, &hdr, sizeof(hdr), &wr, nullptr) && wr == sizeof(hdr);
     std::vector<int16_t> pcm(samples.size());
     for (size_t i = 0; i < samples.size(); i++) {
         float v = samples[i];
@@ -383,18 +391,19 @@ static bool WriteWav48kMono16(const std::wstring& path, const std::vector<float>
         if (v > 1.0f) v = 1.0f;
         pcm[i] = (int16_t)(v * 32767.0f);
     }
-    if (!pcm.empty()) WriteFile(f, pcm.data(), dataBytes, &wr, nullptr);
+    if (ok && !pcm.empty()) ok = WriteFile(f, pcm.data(), dataBytes, &wr, nullptr) && wr == dataBytes;
     CloseHandle(f);
-    return true;
+    return ok;
 }
 
-static void AppendReport(const std::string& text) {
+static bool AppendReport(const std::string& text) {
     std::wstring path = ExeDir() + L"proof-report.txt";
     HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return;
+    if (f == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
-    WriteFile(f, text.data(), (DWORD)text.size(), &wr, nullptr);
+    bool ok = WriteFile(f, text.data(), (DWORD)text.size(), &wr, nullptr) && wr == text.size();
     CloseHandle(f);
+    return ok;
 }
 
 static void DescribeVolume(IMMDevice* dev, std::string& outLine) {
@@ -413,16 +422,11 @@ static void DescribeVolume(IMMDevice* dev, std::string& outLine) {
 }
 
 // ---- Mode 1: Direct VB-Cable loopback latency test (ClearMic OFF) ----
-struct PacketMark {
-    size_t endSample48;
-    LONGLONG qpc;
-};
-
 static int RunCableLatencyTest() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IMMDeviceEnumerator> en;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                __uuidof(MMDeviceEnumerator), (void**)en.out())) || !en.ok()) {
+                                __uuidof(IMMDeviceEnumerator), (void**)en.out())) || !en.ok()) {
         printf("ERROR: MMDeviceEnumerator failed.\n");
         CoUninitialize();
         return 1;
@@ -464,16 +468,18 @@ static int RunCableLatencyTest() {
 
     ComPtr<IAudioRenderClient> renSvc;
     ComPtr<IAudioCaptureClient> capSvc;
-    renCli->GetService(__uuidof(IAudioRenderClient), (void**)renSvc.out());
-    capCli->GetService(__uuidof(IAudioCaptureClient), (void**)capSvc.out());
-
-    // Ensure CABLE Input isn't muted during probe
-    ComPtr<IAudioEndpointVolume> rVolCtrl;
-    if (SUCCEEDED(renDev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)rVolCtrl.out())) && rVolCtrl.ok()) {
-        BOOL m = FALSE; float v = 1.0f;
-        rVolCtrl->GetMute(&m); rVolCtrl->GetMasterVolumeLevelScalar(&v);
-        if (m) rVolCtrl->SetMute(FALSE, nullptr);
-        if (v < 0.99f) rVolCtrl->SetMasterVolumeLevelScalar(1.0f, nullptr);
+    auto cleanup = [&] {
+        renCli->Stop(); capCli->Stop();
+        CoTaskMemFree(renWf); CoTaskMemFree(capWf);
+        CloseHandle(renEv); CloseHandle(capEv);
+    };
+    if (FAILED(renCli->GetService(__uuidof(IAudioRenderClient), (void**)renSvc.out())) ||
+        FAILED(capCli->GetService(__uuidof(IAudioCaptureClient), (void**)capSvc.out())) ||
+        !renSvc.ok() || !capSvc.ok()) {
+        printf("ERROR: Cannot access both VB-Cable endpoints.\n");
+        cleanup();
+        CoUninitialize();
+        return 1;
     }
 
     printf("\n=== ClearMic-LiveProof: Direct VB-Cable Transit Latency ===\n");
@@ -501,7 +507,7 @@ static int RunCableLatencyTest() {
 
     std::atomic<bool> stopCap(false);
     std::vector<float> capRaw;
-    std::vector<PacketMark> capMarks;
+    proof::Clock clock;
 
     struct CapArg {
         IAudioCaptureClient* svc;
@@ -510,8 +516,8 @@ static int RunCableLatencyTest() {
         bool eventDriven;
         std::atomic<bool>* stop;
         std::vector<float>* samples;
-        std::vector<PacketMark>* marks;
-    } capArg = { capSvc.get(), capWf, capEv, capMeta.eventDriven, &stopCap, &capRaw, &capMarks };
+        proof::Clock* clock;
+    } capArg = { capSvc.get(), capWf, capEv, capMeta.eventDriven, &stopCap, &capRaw, &clock };
 
     HANDLE hCapTh = CreateThread(nullptr, 0, [](LPVOID p) -> DWORD {
         CapArg* a = (CapArg*)p;
@@ -520,14 +526,21 @@ static int RunCableLatencyTest() {
         while (!a->stop->load()) {
             WaitForSingleObject(a->ev, a->eventDriven ? 25 : 2);
             UINT32 pkt = 0;
-            while (SUCCEEDED(a->svc->GetNextPacketSize(&pkt)) && pkt > 0) {
+            while (!a->stop->load()) {
+                if (FAILED(a->svc->GetNextPacketSize(&pkt))) { ++a->clock->errors; break; }
+                if (!pkt) break;
                 BYTE* data = nullptr; UINT32 got = 0; DWORD flags = 0;
-                if (FAILED(a->svc->GetBuffer(&data, &got, &flags, nullptr, nullptr))) break;
-                LARGE_INTEGER q; QueryPerformanceCounter(&q);
+                UINT64 stamp = 0;
+                if (FAILED(a->svc->GetBuffer(&data, &got, &flags, nullptr, &stamp))) {
+                    ++a->clock->errors;
+                    break;
+                }
+                if (got) a->clock->packet(a->samples->size(), a->wf->nSamplesPerSec, stamp,
+                                          (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0,
+                                          (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
                 DecodeMono(data, got, a->wf, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, tmp);
-                a->svc->ReleaseBuffer(got);
+                if (FAILED(a->svc->ReleaseBuffer(got))) { ++a->clock->errors; break; }
                 a->samples->insert(a->samples->end(), tmp.begin(), tmp.end());
-                a->marks->push_back({ a->samples->size(), q.QuadPart });
             }
         }
         if (hMm) AvRevertMmThreadCharacteristics(hMm);
@@ -541,8 +554,14 @@ static int RunCableLatencyTest() {
         if (pr > renMeta.bufferFrames) pr = renMeta.bufferFrames;
         if (SUCCEEDED(renSvc->GetBuffer(pr, &pOut)) && pOut) renSvc->ReleaseBuffer(pr, AUDCLNT_BUFFERFLAGS_SILENT);
     }
-    capCli->Start();
-    renCli->Start();
+    if (!hCapTh || FAILED(capCli->Start()) || FAILED(renCli->Start())) {
+        stopCap.store(true);
+        if (hCapTh) { WaitForSingleObject(hCapTh, INFINITE); CloseHandle(hCapTh); }
+        printf("ERROR: Cannot start VB-Cable streams. Close ClearMic and verify both endpoints.\n");
+        cleanup();
+        CoUninitialize();
+        return 1;
+    }
 
     LONGLONG pulseWriteQpc[kNumPulses] = {};
     const size_t pulseOffsetsRen[kNumPulses] = {
@@ -558,7 +577,8 @@ static int RunCableLatencyTest() {
     size_t renPulseSamples = (size_t)(kPulseLen * renMeta.sampleRate / 48000);
     std::vector<float> sliceBuf;
 
-    while (renWritten < totalRenSamples) {
+    const auto deadline = GetTickCount64() + 7000;
+    while (renWritten < totalRenSamples && GetTickCount64() < deadline) {
         WaitForSingleObject(renEv, renMeta.eventDriven ? 25 : 2);
         UINT32 padding = 0;
         if (FAILED(renCli->GetCurrentPadding(&padding))) break;
@@ -570,12 +590,13 @@ static int RunCableLatencyTest() {
         sliceBuf.assign(space, 0.0f);
         bool triggered = false;
         int trigIdx = -1;
+        UINT32 trigOffset = 0;
         for (UINT32 i = 0; i < space; i++) {
             size_t g = renWritten + i;
             if (nextPulse < kNumPulses && g >= pulseOffsetsRen[nextPulse] && g < pulseOffsetsRen[nextPulse] + renPulseSamples) {
                 size_t k = (g - pulseOffsetsRen[nextPulse]) * kPulseLen / renPulseSamples;
                 sliceBuf[i] = pulseShape[k < kPulseLen ? k : (kPulseLen - 1)];
-                if (g == pulseOffsetsRen[nextPulse]) { triggered = true; trigIdx = nextPulse; }
+                if (g == pulseOffsetsRen[nextPulse]) { triggered = true; trigIdx = nextPulse; trigOffset = i; }
             }
             if (nextPulse < kNumPulses && g >= pulseOffsetsRen[nextPulse] + renPulseSamples) nextPulse++;
         }
@@ -583,22 +604,21 @@ static int RunCableLatencyTest() {
         if (SUCCEEDED(renSvc->GetBuffer(space, &out)) && out) {
             EncodeMono(sliceBuf.data(), space, renWf, out);
             LARGE_INTEGER q; QueryPerformanceCounter(&q);
-            renSvc->ReleaseBuffer(space, 0);
-            if (triggered && trigIdx >= 0) pulseWriteQpc[trigIdx] = q.QuadPart;
+            if (FAILED(renSvc->ReleaseBuffer(space, 0))) break;
+            if (triggered && trigIdx >= 0)
+                pulseWriteQpc[trigIdx] = q.QuadPart +
+                    static_cast<LONGLONG>(padding + trigOffset) * qpf.QuadPart / renMeta.sampleRate;
             renWritten += space;
-        }
+        } else break;
     }
     Sleep(350);
     stopCap.store(true);
-    WaitForSingleObject(hCapTh, 3000);
+    WaitForSingleObject(hCapTh, INFINITE);
     CloseHandle(hCapTh);
     renCli->Stop();
     capCli->Stop();
 
-    // Resample capRaw to 48 kHz and scale PacketMarks proportionally
     std::vector<float> cap48 = ResampleLinearTo48k(capRaw, capMeta.sampleRate);
-    double srScale = 48000.0 / (double)capMeta.sampleRate;
-    for (auto& m : capMarks) m.endSample48 = (size_t)(m.endSample48 * srScale);
 
     // Find the 5 bursts by envelope peak around expected windows
     double maxCapAbs = 0.0;
@@ -620,44 +640,20 @@ static int RunCableLatencyTest() {
     report += reportBuf;
 
     // Cross-correlate pulseShape inside expected [tWrite, tWrite + 400ms] window for each pulse
-    auto sampleToQpc = [&](size_t idx48) -> LONGLONG {
-        for (size_t i = 0; i < capMarks.size(); i++) {
-            if (idx48 <= capMarks[i].endSample48) {
-                size_t prevS = (i == 0) ? 0 : capMarks[i - 1].endSample48;
-                size_t span = capMarks[i].endSample48 - prevS;
-                if (span == 0) return capMarks[i].qpc;
-                double frac = (double)(idx48 - prevS) / (double)span;
-                if (i == 0) {
-                    return capMarks[0].qpc - (LONGLONG)((1.0 - frac) * span * qpf.QuadPart / 48000.0);
-                }
-                return capMarks[i - 1].qpc + (LONGLONG)(frac * (capMarks[i].qpc - capMarks[i - 1].qpc));
-            }
-        }
-        return capMarks.empty() ? 0 : capMarks.back().qpc;
-    };
-
-    for (int k = 0; k < kNumPulses; k++) {
+    for (int k = 0; k < kNumPulses && clock.valid(); k++) {
         if (pulseWriteQpc[k] == 0) continue;
-        // Find approximate sample index whose QPC matches pulseWriteQpc[k]
-        size_t startIdx = 0;
-        for (size_t i = 0; i < capMarks.size(); i++) {
-            if (capMarks[i].qpc >= pulseWriteQpc[k]) {
-                startIdx = (i == 0) ? 0 : capMarks[i - 1].endSample48;
-                break;
-            }
-        }
+        const double renderMs = pulseWriteQpc[k] * 1000.0 / qpf.QuadPart;
+        const size_t startIdx = static_cast<size_t>(std::max(0., (renderMs - clock.firstMs) * 48.));
         size_t endIdx = std::min(cap48.size(), startIdx + (size_t)(48000 * 0.40));
         if (endIdx <= startIdx + kPulseLen) continue;
         double bestCorr = 0.0;
         size_t bestOff = startIdx;
         for (size_t s = startIdx; s + kPulseLen < endIdx; s++) {
-            double c = 0.0;
-            for (size_t j = 0; j < kPulseLen; j++) c += (double)cap48[s + j] * (double)pulseShape[j];
-            if (fabs(c) > bestCorr) { bestCorr = fabs(c); bestOff = s; }
+            double score = proof::pulseScore(pulseShape.data(), cap48.data() + s, kPulseLen);
+            if (score > bestCorr) { bestCorr = score; bestOff = s; }
         }
-        if (bestCorr > 0.2 && maxCapAbs > 0.05) {
-            LONGLONG capQpc = sampleToQpc(bestOff);
-            double ms = (double)(capQpc - pulseWriteQpc[k]) * 1000.0 / (double)qpf.QuadPart;
+        if (bestCorr > 0.8) {
+            const double ms = clock.firstMs + bestOff / 48.0 - renderMs;
             if (ms >= 0.0 && ms < 400.0) {
                 lats.push_back(ms);
                 printf("  Pulse #%d: %.1f ms (corr=%.2f)\n", k + 1, ms, bestCorr);
@@ -667,9 +663,13 @@ static int RunCableLatencyTest() {
         }
     }
 
-    if (lats.empty()) {
-        printf("RESULT: No probe pulses detected on CABLE Output (check if ClearMic or another app locked/muted cable).\n");
-        report += "RESULT: No probe pulses detected on CABLE Output.\r\n";
+    const bool enough = renWritten == totalRenSamples && lats.size() >= 3;
+    if (!enough) {
+        snprintf(reportBuf, sizeof(reportBuf),
+                 "INCONCLUSIVE: %zu/%d valid pulses, capture clock %s. Disable ClearMic, check cable mute and retry.\r\n",
+                 lats.size(), kNumPulses, clock.valid() ? "OK" : "invalid");
+        printf("%s", reportBuf);
+        report += reportBuf;
     } else {
         std::sort(lats.begin(), lats.end());
         double med = lats[lats.size() / 2];
@@ -680,13 +680,11 @@ static int RunCableLatencyTest() {
                  med, lats.front(), med, lats.back());
         report += reportBuf;
     }
-    AppendReport(report);
-
-    if (renWf) CoTaskMemFree(renWf);
-    if (capWf) CoTaskMemFree(capWf);
-    CloseHandle(renEv); CloseHandle(capEv);
+    const bool saved = AppendReport(report);
+    if (!saved) printf("ERROR: Could not write proof-report.txt. Check folder permissions.\n");
+    cleanup();
     CoUninitialize();
-    return lats.empty() ? 1 : 0;
+    return enough && saved ? 0 : 1;
 }
 
 // ---- Mode 2: Live Discord Call Proof (simultaneous mic + CABLE Output recording) ----
@@ -699,8 +697,7 @@ struct DualCapState {
     std::atomic<bool>* stop = nullptr;
     UINT32 sr = 48000;
     std::vector<float> samples;
-    LONGLONG firstSampleQpc = 0;
-    bool gotFirst = false;
+    proof::Clock clock;
 };
 
 static DWORD WINAPI DualCapThread(LPVOID p) {
@@ -708,23 +705,24 @@ static DWORD WINAPI DualCapThread(LPVOID p) {
     DWORD mm = 0;
     HANDLE hMm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &mm);
     WaitForSingleObject(s->startEv, INFINITE);
-    LARGE_INTEGER qpf;
-    QueryPerformanceFrequency(&qpf);
     std::vector<float> tmp;
     while (!s->stop->load()) {
         WaitForSingleObject(s->ev, s->eventDriven ? 25 : 2);
-        UINT32 pkt = 0;
-        while (SUCCEEDED(s->svc->GetNextPacketSize(&pkt)) && pkt > 0) {
+        while (!s->stop->load()) {
+            UINT32 pkt = 0;
+            if (FAILED(s->svc->GetNextPacketSize(&pkt))) { ++s->clock.errors; break; }
+            if (!pkt) break;
             BYTE* data = nullptr; UINT32 got = 0; DWORD flags = 0;
-            if (FAILED(s->svc->GetBuffer(&data, &got, &flags, nullptr, nullptr))) break;
-            LARGE_INTEGER q;
-            QueryPerformanceCounter(&q);
-            DecodeMono(data, got, s->wf, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, tmp);
-            s->svc->ReleaseBuffer(got);
-            if (!s->gotFirst && got > 0) {
-                s->gotFirst = true;
-                s->firstSampleQpc = q.QuadPart - (LONGLONG)got * qpf.QuadPart / (LONGLONG)s->sr;
+            UINT64 frameQpc = 0;
+            if (FAILED(s->svc->GetBuffer(&data, &got, &flags, nullptr, &frameQpc))) {
+                ++s->clock.errors;
+                break;
             }
+            if (got) s->clock.packet(s->samples.size(), s->sr, frameQpc,
+                                    (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) != 0,
+                                    (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
+            DecodeMono(data, got, s->wf, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, tmp);
+            if (FAILED(s->svc->ReleaseBuffer(got))) { ++s->clock.errors; break; }
             s->samples.insert(s->samples.end(), tmp.begin(), tmp.end());
         }
     }
@@ -743,13 +741,13 @@ static double ComputeDbfs(const std::vector<float>& v, size_t start, size_t len)
 }
 
 static int RunLiveRecordProof(int seconds) {
-    if (seconds < 5) seconds = 5;
+    if (seconds < 8) seconds = 8;
     if (seconds > 60) seconds = 60;
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IMMDeviceEnumerator> en;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                __uuidof(MMDeviceEnumerator), (void**)en.out())) || !en.ok()) {
+                                __uuidof(IMMDeviceEnumerator), (void**)en.out())) || !en.ok()) {
         printf("ERROR: MMDeviceEnumerator failed.\n");
         CoUninitialize();
         return 1;
@@ -799,8 +797,15 @@ static int RunLiveRecordProof(int seconds) {
     }
 
     ComPtr<IAudioCaptureClient> svcMic, svcCab;
-    cliMic->GetService(__uuidof(IAudioCaptureClient), (void**)svcMic.out());
-    cliCab->GetService(__uuidof(IAudioCaptureClient), (void**)svcCab.out());
+    if (FAILED(cliMic->GetService(__uuidof(IAudioCaptureClient), (void**)svcMic.out())) ||
+        FAILED(cliCab->GetService(__uuidof(IAudioCaptureClient), (void**)svcCab.out())) ||
+        !svcMic.ok() || !svcCab.ok()) {
+        printf("ERROR: Cannot access both capture streams. Check mic access and CABLE Output.\n");
+        CoTaskMemFree(wfMic); CoTaskMemFree(wfCab);
+        CloseHandle(evMic); CloseHandle(evCab);
+        CoUninitialize();
+        return 1;
+    }
 
     printf("\n=== ClearMic-LiveProof: Live Discord Call Recording (%d s) ===\n", seconds);
     printf("Physical Mic : %s (%u Hz, %s)\n", Utf8FromWide(micName).c_str(), metaMic.sampleRate, micVol.c_str());
@@ -819,13 +824,24 @@ static int RunLiveRecordProof(int seconds) {
     HANDLE thMic = CreateThread(nullptr, 0, DualCapThread, &stMic, 0, nullptr);
     HANDLE thCab = CreateThread(nullptr, 0, DualCapThread, &stCab, 0, nullptr);
 
-    cliMic->Start();
-    cliCab->Start();
+    if (!startEv || !thMic || !thCab || FAILED(cliMic->Start()) || FAILED(cliCab->Start())) {
+        printf("ERROR: Capture could not start. Check both endpoints and retry.\n");
+        stopRec.store(true);
+        if (startEv) SetEvent(startEv);
+        if (thMic) { WaitForSingleObject(thMic, INFINITE); CloseHandle(thMic); }
+        if (thCab) { WaitForSingleObject(thCab, INFINITE); CloseHandle(thCab); }
+        if (startEv) CloseHandle(startEv);
+        cliMic->Stop(); cliCab->Stop();
+        CoTaskMemFree(wfMic); CoTaskMemFree(wfCab);
+        CloseHandle(evMic); CloseHandle(evCab);
+        CoUninitialize();
+        return 1;
+    }
     SetEvent(startEv);
 
     for (int s = 0; s < seconds; s++) {
         if (s == 0) printf("[%2d/%2ds] Stay QUIET for 3s (measuring room/fan noise floor)...\n", s, seconds);
-        else if (s == 3) printf("[%2d/%2ds] CLAP ONCE sharply near mic (aligns exact latency)...\n", s, seconds);
+        else if (s == 3) printf("[%2d/%2ds] Get ready to speak; skip loud claps or taps...\n", s, seconds);
         else if (s == 5) printf("[%2d/%2ds] SPEAK NORMALLY in your Discord call until finish...\n", s, seconds);
         else if (s % 5 == 0) printf("[%2d/%2ds] Keep speaking in your call...\n", s, seconds);
         fflush(stdout);
@@ -833,8 +849,8 @@ static int RunLiveRecordProof(int seconds) {
     }
 
     stopRec.store(true);
-    WaitForSingleObject(thMic, 3000);
-    WaitForSingleObject(thCab, 3000);
+    WaitForSingleObject(thMic, INFINITE);
+    WaitForSingleObject(thCab, INFINITE);
     CloseHandle(thMic); CloseHandle(thCab); CloseHandle(startEv);
     cliMic->Stop();
     cliCab->Stop();
@@ -842,74 +858,32 @@ static int RunLiveRecordProof(int seconds) {
     std::vector<float> raw48 = ResampleLinearTo48k(stMic.samples, metaMic.sampleRate);
     std::vector<float> cln48 = ResampleLinearTo48k(stCab.samples, metaCab.sampleRate);
 
-    WriteWav48kMono16(ExeDir() + L"proof-raw-mic.wav", raw48);
-    WriteWav48kMono16(ExeDir() + L"proof-clean-cable.wav", cln48);
+    const bool wroteRaw = WriteWav48kMono16(ExeDir() + L"proof-raw-mic.wav", raw48);
+    const bool wroteClean = WriteWav48kMono16(ExeDir() + L"proof-clean-cable.wav", cln48);
+    if (!wroteRaw || !wroteClean) printf("ERROR: Could not write both WAVs. Check disk space and folder permissions.\n");
 
-    LARGE_INTEGER qpf;
-    QueryPerformanceFrequency(&qpf);
-    double startOffsetMs = 0.0;
-    if (stMic.gotFirst && stCab.gotFirst) {
-        startOffsetMs = (double)(stCab.firstSampleQpc - stMic.firstSampleQpc) * 1000.0 / (double)qpf.QuadPart;
-    }
-    int startOffsetSamples = (int)llround(startOffsetMs * 48.0);
-
-    // Cross-correlation over lags corresponding to real latency -50 ms .. +400 ms
-    // Real latency = idx_clean - idx_raw + startOffsetSamples
-    int minDiffSmp = -2400; // -50 ms
-    int maxDiffSmp = 19200; // +400 ms
-    double bestR = -1.0;
-    int bestDiffSmp = 0;
-
-    if (raw48.size() > 48000 && cln48.size() > 48000) {
-        // Compute over coarse 4-sample step first (downsampled fast search), then refine +-8 samples
-        size_t winStart = 48000; // skip first 1s settle
-        size_t winEnd = std::min(raw48.size(), cln48.size()) - 24000;
-        if (winEnd > winStart + 48000) {
-            auto corrAt = [&](int diffSmp) -> double {
-                int idxShift = diffSmp - startOffsetSamples; // cln[i + idxShift] aligns with raw[i]
-                double num = 0.0, eA = 0.0, eB = 0.0;
-                for (size_t i = winStart; i < winEnd; i += 4) {
-                    long long j = (long long)i + idxShift;
-                    if (j < 0 || (size_t)j >= cln48.size()) continue;
-                    double a = raw48[i];
-                    double b = cln48[(size_t)j];
-                    num += a * b;
-                    eA += a * a;
-                    eB += b * b;
-                }
-                double den = sqrt(eA * eB);
-                return den > 1e-9 ? (num / den) : 0.0;
-            };
-            for (int d = minDiffSmp; d <= maxDiffSmp; d += 8) {
-                double r = corrAt(d);
-                if (r > bestR) { bestR = r; bestDiffSmp = d; }
-            }
-            int fineStart = std::max(minDiffSmp, bestDiffSmp - 12);
-            int fineEnd = std::min(maxDiffSmp, bestDiffSmp + 12);
-            for (int d = fineStart; d <= fineEnd; d++) {
-                int idxShift = d - startOffsetSamples;
-                double num = 0.0, eA = 0.0, eB = 0.0;
-                for (size_t i = winStart; i < winEnd; i++) {
-                    long long j = (long long)i + idxShift;
-                    if (j < 0 || (size_t)j >= cln48.size()) continue;
-                    double a = raw48[i], b = cln48[(size_t)j];
-                    num += a * b; eA += a * a; eB += b * b;
-                }
-                double den = sqrt(eA * eB);
-                double r = den > 1e-9 ? (num / den) : 0.0;
-                if (r > bestR) { bestR = r; bestDiffSmp = d; }
-            }
-        }
-    }
-
-    double liveLatencyMs = (double)bestDiffSmp / 48.0;
-    int idxShift = bestDiffSmp - startOffsetSamples;
+    const bool clocksOk = stMic.clock.valid() && stCab.clock.valid();
+    const double startOffsetMs = stCab.clock.firstMs - stMic.clock.firstMs;
+    auto estimate = clocksOk && std::abs(startOffsetMs) <= 1000.0
+        ? proof::estimate(raw48, cln48, (int)llround(startOffsetMs * 48.0))
+        : proof::Estimate{};
+    const int idxShift = estimate.shift;
+    char latency[384];
+    if (estimate.valid)
+        snprintf(latency, sizeof(latency), "%.1f ms (local mic to CABLE Output, r=%.3f; excludes Discord network)",
+                 estimate.ms, estimate.score);
+    else
+        snprintf(latency, sizeof(latency), "INCONCLUSIVE: %s",
+                 !clocksOk ? "capture clock error, drop or drift; close competing audio apps and retry"
+                           : "no stable speech match; check CABLE Output, warm up ClearMic and speak continuously");
 
     // 1-second RMS windows to measure quietest (noise floor) and loudest (speech)
     size_t minLen = std::min(raw48.size(), cln48.size());
     size_t quietIdx = 0, speechIdx = 0;
     double quietRawDb = 999.0, speechRawDb = -999.0;
     for (size_t pos = 24000; pos + 48000 <= minLen; pos += 24000) {
+        const long long aligned = static_cast<long long>(pos) + idxShift;
+        if (aligned < 0 || static_cast<size_t>(aligned) + 48000 > cln48.size()) continue;
         double db = ComputeDbfs(raw48, pos, 48000);
         if (db < quietRawDb) { quietRawDb = db; quietIdx = pos; }
         if (db > speechRawDb) { speechRawDb = db; speechIdx = pos; }
@@ -966,6 +940,17 @@ static int RunLiveRecordProof(int seconds) {
         }
     }
 
+    char levels[512];
+    if (estimate.valid)
+        snprintf(levels, sizeof(levels),
+                 "Noise Floor  : raw=%.1f dBFS -> clean=%.1f dBFS (reduction=%.1f dB)\r\n"
+                 "Speech Window: raw=%.1f dBFS -> clean=%.1f dBFS | peak=%.1f dBFS | clipped=%zu\r\n"
+                 "Max Zero-Run : %zu samples (%.1f ms) during speech window\r\n",
+                 quietRawDb, quietCleanDb, noiseReductionDb, speechRawDb, speechCleanDb,
+                 peakCleanDb, clipped, maxZeroRun, maxZeroRun / 48.0);
+    else
+        snprintf(levels, sizeof(levels), "Aligned levels unavailable. CABLE Output peak=%.1f dBFS | clipped=%zu\r\n",
+                 peakCleanDb, clipped);
     char summary[4096];
     snprintf(summary, sizeof(summary),
              "\r\n=== ClearMic Live Discord Call Proof (%ds) ===\r\n"
@@ -973,20 +958,18 @@ static int RunLiveRecordProof(int seconds) {
              "CABLE Output : %s (%u Hz, %s)\r\n"
              "CABLE Input  : %s (%s)\r\n"
              "Samples cap  : raw=%zu clean=%zu (startOffset=%.1f ms)\r\n"
-             "Live Latency : %.1f ms (cross-corr r=%.3f%s)\r\n"
-             "Noise Floor  : raw=%.1f dBFS -> clean=%.1f dBFS (reduction=%.1f dB)\r\n"
-             "Speech Window: raw=%.1f dBFS -> clean=%.1f dBFS | peak=%.1f dBFS | clipped=%zu\r\n"
-             "Max Zero-Run : %zu samples (%.1f ms) during speech window\r\n"
-             "WAV Proofs   : proof-raw-mic.wav & proof-clean-cable.wav\r\n",
+             "Live Latency : %s\r\n"
+             "Capture clock: raw errors=%u gaps=%u drift=%.2f ms; cable errors=%u gaps=%u drift=%.2f ms\r\n"
+             "%s"
+             "WAV Proofs   : %s\r\n",
              seconds,
              Utf8FromWide(micName).c_str(), metaMic.sampleRate, micVol.c_str(),
              Utf8FromWide(cabOutName).c_str(), metaCab.sampleRate, cabOutVol.c_str(),
              cabInDev.ok() ? Utf8FromWide(cabInName).c_str() : "N/A", cabInVol.c_str(),
              raw48.size(), cln48.size(), startOffsetMs,
-             liveLatencyMs, bestR, (bestR < 0.25 ? " - LOW CONFIDENCE: clap/speak louder!" : ""),
-             quietRawDb, quietCleanDb, noiseReductionDb,
-             speechRawDb, speechCleanDb, peakCleanDb, clipped,
-             maxZeroRun, 1000.0 * (double)maxZeroRun / 48000.0);
+             latency, stMic.clock.errors, stMic.clock.gaps, stMic.clock.driftMs,
+             stCab.clock.errors, stCab.clock.gaps, stCab.clock.driftMs,
+             levels, wroteRaw && wroteClean ? "proof-raw-mic.wav & proof-clean-cable.wav" : "write failed");
 
     printf("\n%s", summary);
     if (!dfTail.empty()) {
@@ -997,14 +980,15 @@ static int RunLiveRecordProof(int seconds) {
     if (!dfTail.empty()) {
         fullReport += "--- df-log.txt (tail) ---\r\n" + dfTail + "\r\n";
     }
-    AppendReport(fullReport);
-    printf("Saved report -> %sproof-report.txt\n", Utf8FromWide(ExeDir()).c_str());
+    bool saved = AppendReport(fullReport);
+    if (saved) printf("Saved report -> %sproof-report.txt\n", Utf8FromWide(ExeDir()).c_str());
+    else printf("ERROR: Could not write proof-report.txt. Check folder permissions.\n");
 
     if (wfMic) CoTaskMemFree(wfMic);
     if (wfCab) CoTaskMemFree(wfCab);
     CloseHandle(evMic); CloseHandle(evCab);
     CoUninitialize();
-    return 0;
+    return estimate.valid && saved && wroteRaw && wroteClean ? 0 : 1;
 }
 
 static void PrintUsage() {
